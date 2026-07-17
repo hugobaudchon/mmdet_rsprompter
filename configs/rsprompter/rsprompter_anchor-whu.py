@@ -72,7 +72,7 @@ code_root = '/mnt/home/xx/codes/RSPrompter'
 data_root = '/mnt/home/xx/data/WHU'
 
 batch_size_per_gpu = 2
-num_workers = 8
+num_workers = 6
 persistent_workers = True
 train_dataloader = dict(
     batch_size=batch_size_per_gpu,

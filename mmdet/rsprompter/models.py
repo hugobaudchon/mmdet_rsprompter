@@ -1,4 +1,5 @@
 import copy
+import os
 import warnings
 import einops
 import numpy as np
@@ -22,11 +23,24 @@ from mmdet.models.utils import unpack_gt_instances, empty_instances, multi_apply
     get_uncertain_point_coords_with_randomness
 from mmdet.registry import MODELS
 from mmdet.structures import SampleList, DetDataSample, OptSampleList
-from mmdet.structures.bbox import bbox2roi
+from mmdet.structures.bbox import bbox2roi, bbox_mapping_back
 from mmdet.utils import OptConfigType, MultiConfig, ConfigType, InstanceList, reduce_mean
 import torch.nn.functional as F
 
 from mmpretrain.models import LayerNorm2d
+
+
+def _debug_vis_enabled() -> bool:
+    """Check env flag for debug image logging."""
+    return os.getenv('RSPROMPTER_DEBUG_VIS', '1').lower() not in ('0', 'false', 'off')
+
+
+def _debug_vis_interval(default: int = 3) -> int:
+    """Get env-configured interval for debug image logging."""
+    try:
+        return max(1, int(os.getenv('RSPROMPTER_DEBUG_VIS_INTERVAL', default)))
+    except Exception:
+        return default
 
 
 @MODELS.register_module(force=True)
@@ -138,6 +152,7 @@ class RSPrompterAnchor(MaskRCNN):
 
         roi_losses = self.roi_head.loss(
             x, rpn_results_list, batch_data_samples,
+            batch_inputs,
             image_embeddings=image_embeddings,
             image_positional_embeddings=image_positional_embeddings,
         )
@@ -167,7 +182,186 @@ class RSPrompterAnchor(MaskRCNN):
         )
         batch_data_samples = self.add_pred_to_datasample(
             batch_data_samples, results_list)
+        
+        # Rescale GT bboxes/masks to original space to match rescaled predictions
+        if rescale:
+            for data_sample in batch_data_samples:
+                if hasattr(data_sample, 'gt_instances') and data_sample.gt_instances is not None:
+                    meta = getattr(data_sample, 'metainfo', {}) or {}
+                    scale_factor = meta.get('scale_factor', None)
+                    if scale_factor is not None:
+                        # scale_factor is (w_scale, h_scale), we need inverse
+                        inv_scale = (1.0 / scale_factor[0], 1.0 / scale_factor[1])
+                        gt_inst = data_sample.gt_instances
+                        if hasattr(gt_inst, 'bboxes') and gt_inst.bboxes is not None:
+                            bboxes = gt_inst.bboxes
+                            if hasattr(bboxes, 'rescale_'):
+                                bboxes.rescale_(inv_scale)
+                            elif hasattr(bboxes, 'tensor'):
+                                # HorizontalBoxes or similar
+                                inv_tensor = bboxes.tensor.new_tensor([inv_scale[0], inv_scale[1], inv_scale[0], inv_scale[1]])
+                                bboxes.tensor *= inv_tensor
+                            elif isinstance(bboxes, torch.Tensor):
+                                inv_tensor = bboxes.new_tensor([inv_scale[0], inv_scale[1], inv_scale[0], inv_scale[1]])
+                                gt_inst.bboxes = bboxes * inv_tensor
+                        # Rescale masks to original shape
+                        if hasattr(gt_inst, 'masks') and gt_inst.masks is not None:
+                            ori_shape = meta.get('ori_shape', None)
+                            if ori_shape is not None:
+                                masks = gt_inst.masks
+                                if hasattr(masks, 'resize'):
+                                    gt_inst.masks = masks.resize(ori_shape[:2])
+        
+        self._maybe_debug_eval_vis(batch_inputs, batch_data_samples)
         return batch_data_samples
+
+    def _maybe_debug_eval_vis(self,
+                              batch_inputs: Optional[Tensor],
+                              batch_data_samples: Optional[SampleList]) -> None:
+        if batch_inputs is None or batch_data_samples is None:
+            return
+        if not is_main_process():
+            return
+        if not _debug_vis_enabled():
+            return
+        interval = _debug_vis_interval()
+        if not hasattr(self, '_debug_eval_iter'):
+            self._debug_eval_iter = 0
+        self._debug_eval_iter += 1
+        if self._debug_eval_iter % interval != 0:
+            return
+        try:
+            import cv2
+        except Exception:
+            return
+
+        max_images = 10
+        max_samples = 1
+        out_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '..', '..', 'debug_loss_vis_eval'))
+
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            batch_tensor = batch_inputs if isinstance(batch_inputs, torch.Tensor) else torch.stack(batch_inputs, dim=0)
+
+            with torch.no_grad():
+                for i in range(min(len(batch_data_samples), max_samples)):
+                    meta = getattr(batch_data_samples[i], 'metainfo', {}) or {}
+
+                    img_tensor = batch_tensor[i].detach().float().cpu()
+                    img = img_tensor.permute(1, 2, 0).numpy()
+                    if img.shape[2] == 1:
+                        img = np.repeat(img, 3, axis=2)
+                    img_min, img_max = img.min(), img.max()
+                    if img_max - img_min > 1e-5:
+                        img = (img - img_min) / (img_max - img_min)
+                    img = (img * 255).clip(0, 255).astype(np.uint8)
+                    img = img[..., ::-1].copy()
+                    ori_shape = meta.get('ori_shape')
+                    scale_factor = meta.get('scale_factor')
+                    if ori_shape is not None and len(ori_shape) >= 2:
+                        img = cv2.resize(img, (int(ori_shape[1]), int(ori_shape[0])), interpolation=cv2.INTER_LINEAR)
+
+                    gt_img = img.copy()
+                    pred_img = img.copy()
+                    img_h, img_w = img.shape[:2]
+
+                    gt_instances = getattr(batch_data_samples[i], 'gt_instances', None)
+                    if gt_instances is not None:
+                        gt_bboxes = getattr(gt_instances, 'bboxes', None)
+                        # GT bboxes are already in original space (rescaled in predict method)
+                        if hasattr(gt_bboxes, 'tensor'):
+                            gt_bboxes = gt_bboxes.tensor
+                        if isinstance(gt_bboxes, torch.Tensor):
+                            gt_bboxes = gt_bboxes.detach().cpu().numpy()
+                        if gt_bboxes is not None and len(gt_bboxes) > 0:
+                            for bbox in gt_bboxes:
+                                x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+                                x1 = max(0, min(x1, img_w - 1))
+                                y1 = max(0, min(y1, img_h - 1))
+                                x2 = max(0, min(x2, img_w - 1))
+                                y2 = max(0, min(y2, img_h - 1))
+                                if x2 > x1 and y2 > y1:
+                                    cv2.rectangle(gt_img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+                        gt_masks = getattr(gt_instances, 'masks', None)
+                        if gt_masks is not None:
+                            if hasattr(gt_masks, 'to_tensor'):
+                                gt_masks = gt_masks.to_tensor(dtype=torch.uint8, device='cpu')
+                            elif isinstance(gt_masks, torch.Tensor):
+                                gt_masks = gt_masks.detach().cpu().to(torch.uint8)
+                            if isinstance(gt_masks, torch.Tensor):
+                                gt_masks = gt_masks.numpy()
+                            if gt_masks is not None and len(gt_masks) > 0:
+                                overlay = gt_img.copy()
+                                for mask in gt_masks:
+                                    mask = mask.astype(bool)
+                                    if mask.shape != (img_h, img_w):
+                                        mask = cv2.resize(
+                                            mask.astype(np.uint8),
+                                            (img_w, img_h),
+                                            interpolation=cv2.INTER_NEAREST) > 0
+                                    overlay[mask] = (0, 255, 0)
+                                gt_img = cv2.addWeighted(gt_img, 0.7, overlay, 0.3, 0)
+
+                    pred_instances = getattr(batch_data_samples[i], 'pred_instances', None)
+                    if pred_instances is not None:
+                        pred_bboxes = getattr(pred_instances, 'bboxes', None)
+                        if hasattr(pred_bboxes, 'tensor'):
+                            pred_bboxes = pred_bboxes.tensor
+                        if isinstance(pred_bboxes, torch.Tensor):
+                            pred_bboxes = pred_bboxes.detach().cpu().numpy()
+                        if pred_bboxes is not None and len(pred_bboxes) > 0:
+                            for bbox in pred_bboxes:
+                                x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+                                x1 = max(0, min(x1, img_w - 1))
+                                y1 = max(0, min(y1, img_h - 1))
+                                x2 = max(0, min(x2, img_w - 1))
+                                y2 = max(0, min(y2, img_h - 1))
+                                if x2 > x1 and y2 > y1:
+                                    cv2.rectangle(pred_img, (x1, y1), (x2, y2), (0, 0, 255), 2)
+
+                        pred_masks = getattr(pred_instances, 'masks', None)
+                        if pred_masks is not None:
+                            if hasattr(pred_masks, 'to_tensor'):
+                                pred_masks = pred_masks.to_tensor(dtype=torch.uint8, device='cpu')
+                            elif isinstance(pred_masks, torch.Tensor):
+                                pred_masks = pred_masks.detach().cpu().to(torch.uint8)
+                            if isinstance(pred_masks, torch.Tensor):
+                                pred_masks = pred_masks.numpy()
+                            if pred_masks is not None and len(pred_masks) > 0:
+                                overlay = pred_img.copy()
+                                for mask in pred_masks:
+                                    mask = mask.astype(bool)
+                                    if mask.shape != (img_h, img_w):
+                                        mask = cv2.resize(
+                                            mask.astype(np.uint8),
+                                            (img_w, img_h),
+                                            interpolation=cv2.INTER_NEAREST) > 0
+                                    overlay[mask] = (0, 0, 255)
+                                pred_img = cv2.addWeighted(pred_img, 0.7, overlay, 0.3, 0)
+
+                    cv2.putText(gt_img, 'GT', (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+                    cv2.putText(pred_img, 'Pred', (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+
+                    combined = np.hstack([gt_img, pred_img])
+                    out_path = os.path.join(out_dir, f'iter_{self._debug_eval_iter:06d}_sample_{i}.jpg')
+                    cv2.imwrite(out_path, combined)
+
+            image_files = [
+                os.path.join(out_dir, fname)
+                for fname in os.listdir(out_dir)
+                if fname.startswith('iter_') and fname.endswith('.jpg')
+            ]
+            image_files.sort(key=os.path.getmtime)
+            while len(image_files) > max_images:
+                oldest_file = image_files.pop(0)
+                try:
+                    os.remove(oldest_file)
+                except OSError:
+                    pass
+        except Exception as exc:
+            warnings.warn(f'Failed to write debug eval visualization: {exc}')
 
 
 @MODELS.register_module()
@@ -366,7 +560,9 @@ class RSMask2FormerHead(Mask2FormerHead, BaseModule):
 
         image_embeddings = torch.repeat_interleave(image_embeddings, repeats=self.num_queries, dim=0)
         image_positional_embeddings = torch.repeat_interleave(image_positional_embeddings, repeats=self.num_queries, dim=0)
-        mask_pred, iou_predictions, mask_dencoder_attentions = self.mask_decoder(
+        # transformers>=5: SamMaskDecoder.forward dropped output_attentions and returns
+        # (masks, iou) — no attentions.
+        mask_pred, iou_predictions = self.mask_decoder(
             image_embeddings=image_embeddings,
             image_positional_embeddings=image_positional_embeddings,
             sparse_prompt_embeddings=sparse_embeddings,
@@ -374,7 +570,6 @@ class RSMask2FormerHead(Mask2FormerHead, BaseModule):
             multimask_output=self.multimask_output,
             attention_similarity=self.attention_similarity,
             target_embedding=self.target_embedding,
-            output_attentions=self.output_attentions,
         )
         mask_pred = mask_pred.reshape(img_bs, -1, *mask_pred.shape[-2:])
         if not self.decoder_plus:
@@ -887,10 +1082,14 @@ class RSSamPromptEncoder(SamPromptEncoder, BaseModule):
             init_cfg=None,
     ):
         BaseModule.__init__(self, init_cfg=init_cfg)
-        sam_config = SamConfig.from_pretrained(hf_pretrain_name).prompt_encoder_config
+        # transformers>=5: SamPromptEncoder takes the full SamConfig (it derives the
+        # prompt_encoder/vision sub-configs itself; shared_patch_embedding arg is gone).
+        # Updating the nested sub-config still works — it's the same object.
+        full_sam_config = SamConfig.from_pretrained(hf_pretrain_name)
+        sam_config = full_sam_config.prompt_encoder_config
         if extra_config is not None:
             sam_config.update(extra_config)
-        self.prompt_encoder = SamPromptEncoder(sam_config, shared_patch_embedding=None)
+        self.prompt_encoder = SamPromptEncoder(full_sam_config)
 
     def forward(self, *args, **kwargs):
         return self.prompt_encoder(*args, **kwargs)
@@ -1455,6 +1654,7 @@ class RSPrompterAnchorRoIPromptHead(StandardRoIHead):
 
     def loss(self, x: Tuple[Tensor], rpn_results_list: InstanceList,
              batch_data_samples: List[DetDataSample],
+             batch_inputs: Optional[Tensor] = None,
              # extra inputs
              image_embeddings=None,
              image_positional_embeddings=None,
@@ -1505,8 +1705,184 @@ class RSPrompterAnchorRoIPromptHead(StandardRoIHead):
                 image_positional_embeddings=image_positional_embeddings,
             )
             losses.update(mask_results['loss_mask'])
+            self._maybe_debug_loss_vis(
+                batch_inputs=batch_inputs,
+                batch_data_samples=batch_data_samples,
+                sampling_results=sampling_results,
+                mask_results=mask_results,
+            )
 
         return losses
+
+    def _maybe_debug_loss_vis(self,
+                              batch_inputs: Optional[Tensor],
+                              batch_data_samples: Optional[List[DetDataSample]],
+                              sampling_results: List[SamplingResult],
+                              mask_results: dict) -> None:
+        if batch_inputs is None or batch_data_samples is None:
+            return
+        if not is_main_process() or not _debug_vis_enabled():
+            return
+        interval = _debug_vis_interval()
+        if not hasattr(self, '_debug_iter'):
+            self._debug_iter = 0
+        self._debug_iter += 1
+        if self._debug_iter % interval != 0:
+            return
+
+        try:
+            import cv2
+        except Exception:
+            return
+
+        max_images = 10
+        max_samples = 1
+        out_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '..', '..', 'debug_loss_vis'))
+
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            batch_tensor = batch_inputs if isinstance(batch_inputs, torch.Tensor) else torch.stack(batch_inputs, dim=0)
+
+            mask_preds = mask_results.get('mask_preds')
+            num_pos = [res.pos_priors.shape[0] for res in sampling_results]
+            mask_preds_by_img = []
+            if mask_preds is None:
+                mask_preds_by_img = [None] * len(batch_data_samples)
+            else:
+                start = 0
+                for count in num_pos:
+                    mask_preds_by_img.append(mask_preds[start:start + count])
+                    start += count
+
+            with torch.no_grad():
+                for i in range(min(len(batch_data_samples), max_samples)):
+                    meta = getattr(batch_data_samples[i], 'metainfo', {}) or {}
+
+                    # Always visualize in the transformed (training) image space
+                    img_tensor = batch_tensor[i].detach().float().cpu()
+                    img = img_tensor.permute(1, 2, 0).numpy()
+                    if img.shape[2] == 1:
+                        img = np.repeat(img, 3, axis=2)
+                    img_min = img.min()
+                    img_max = img.max()
+                    if img_max - img_min > 1e-5:
+                        img = (img - img_min) / (img_max - img_min)
+                    img = (img * 255).clip(0, 255).astype(np.uint8)
+                    img = img[..., ::-1].copy()
+
+                    gt_img = img.copy()
+                    pred_img = img.copy()
+                    img_h, img_w = img.shape[:2]
+
+                    gt_instances = batch_data_samples[i].gt_instances
+                    if gt_instances is not None:
+                        gt_bboxes = getattr(gt_instances, 'bboxes', None)
+                        if hasattr(gt_bboxes, 'tensor'):
+                            gt_bboxes = gt_bboxes.tensor
+                        if isinstance(gt_bboxes, torch.Tensor):
+                            gt_bboxes = gt_bboxes.detach().cpu().numpy()
+                        if gt_bboxes is not None and len(gt_bboxes) > 0:
+                            for bbox in gt_bboxes:
+                                x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+                                x1 = max(0, min(x1, img_w - 1))
+                                y1 = max(0, min(y1, img_h - 1))
+                                x2 = max(0, min(x2, img_w - 1))
+                                y2 = max(0, min(y2, img_h - 1))
+                                if x2 > x1 and y2 > y1:
+                                    cv2.rectangle(gt_img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+                        gt_masks = getattr(gt_instances, 'masks', None)
+                        if gt_masks is not None:
+                            if hasattr(gt_masks, 'to_tensor'):
+                                gt_masks = gt_masks.to_tensor(dtype=torch.uint8, device='cpu')
+                            elif isinstance(gt_masks, torch.Tensor):
+                                gt_masks = gt_masks.detach().cpu().to(torch.uint8)
+                            if isinstance(gt_masks, torch.Tensor):
+                                gt_masks = gt_masks.numpy()
+                            if gt_masks is not None and len(gt_masks) > 0:
+                                overlay = gt_img.copy()
+                                for mask in gt_masks:
+                                    mask = mask.astype(bool)
+                                    if mask.shape != (img_h, img_w):
+                                        mask = cv2.resize(
+                                            mask.astype(np.uint8),
+                                            (img_w, img_h),
+                                            interpolation=cv2.INTER_NEAREST) > 0
+                                    overlay[mask] = (0, 255, 0)
+                                gt_img = cv2.addWeighted(gt_img, 0.7, overlay, 0.3, 0)
+
+                    pos_bboxes = sampling_results[i].pos_priors
+                    if hasattr(pos_bboxes, 'tensor'):
+                        pos_bboxes = pos_bboxes.tensor
+                    pos_labels = getattr(sampling_results[i], 'pos_gt_labels', None)
+                    if pos_labels is None:
+                        pos_labels = pos_bboxes.new_zeros((pos_bboxes.shape[0],), dtype=torch.long)
+
+                    pred_bboxes = pos_bboxes
+                    pred_bboxes_np = pred_bboxes.detach().cpu().numpy() if isinstance(pred_bboxes, torch.Tensor) else None
+
+                    pred_masks = mask_preds_by_img[i]
+                    full_masks = None
+                    if pred_masks is not None and pred_masks.numel() > 0 and pos_bboxes is not None and pos_bboxes.numel() > 0:
+                        full_masks = self.mask_head._predict_by_feat_single(
+                            mask_preds=pred_masks,
+                            bboxes=pos_bboxes,
+                            labels=pos_labels,
+                            img_meta=meta,
+                            rcnn_test_cfg=self.test_cfg,
+                            rescale=False,
+                            activate_map=False)
+
+                    if pred_bboxes_np is not None and len(pred_bboxes_np) > 0:
+                        for bbox in pred_bboxes_np:
+                            x1, y1, x2, y2 = [int(v) for v in bbox[:4]]
+                            x1 = max(0, min(x1, img_w - 1))
+                            y1 = max(0, min(y1, img_h - 1))
+                            x2 = max(0, min(x2, img_w - 1))
+                            y2 = max(0, min(y2, img_h - 1))
+                            if x2 > x1 and y2 > y1:
+                                cv2.rectangle(pred_img, (x1, y1), (x2, y2), (0, 0, 255), 2)
+
+                    if full_masks is not None and full_masks.numel() > 0:
+                        overlay = pred_img.copy()
+                        mask_np = full_masks.detach().cpu().numpy().astype(bool)
+                        mask_h, mask_w = mask_np.shape[1:]
+                        # Resize masks to the visualized image resolution
+                        if (mask_h, mask_w) != (img_h, img_w):
+                            resized_masks = []
+                            for mask in mask_np:
+                                mask_resized = cv2.resize(
+                                    mask.astype(np.uint8),
+                                    (img_w, img_h),
+                                    interpolation=cv2.INTER_NEAREST) > 0
+                                resized_masks.append(mask_resized)
+                            mask_np = np.stack(resized_masks, axis=0)
+                        for mask in mask_np:
+                            overlay[mask] = (0, 0, 255)
+                        pred_img = cv2.addWeighted(pred_img, 0.7, overlay, 0.3, 0)
+
+                    cv2.putText(gt_img, 'GT', (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+                    cv2.putText(pred_img, 'Pred', (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+
+                    combined = np.hstack([gt_img, pred_img])
+                    out_path = os.path.join(out_dir, f'iter_{self._debug_iter:06d}_sample_{i}.jpg')
+                    cv2.imwrite(out_path, combined)
+
+            image_files = [
+                os.path.join(out_dir, fname)
+                for fname in os.listdir(out_dir)
+                if fname.startswith('iter_') and fname.endswith('.jpg')
+            ]
+            image_files.sort(key=os.path.getmtime)
+            while len(image_files) > max_images:
+                oldest_file = image_files.pop(0)
+                try:
+                    os.remove(oldest_file)
+                except OSError:
+                    pass
+        except Exception as exc:
+            warnings.warn(f'Failed to write debug loss visualization: {exc}')
 
     def predict_mask(
         self,
@@ -1586,7 +1962,8 @@ class RSPrompterAnchorRoIPromptHead(StandardRoIHead):
 
         if self.with_mask:
             results_list = self.predict_mask(
-                x, batch_img_metas, results_list, rescale=rescale,
+                x, batch_img_metas, results_list,
+                rescale=rescale,
                 image_embeddings=image_embeddings,
                 image_positional_embeddings=image_positional_embeddings,
             )
@@ -1682,7 +2059,9 @@ class RSPrompterAnchorMaskHead(FCNMaskHead, BaseModule):
         image_embeddings = image_embeddings.repeat_interleave(num_roi_per_image, dim=0)
         image_positional_embeddings = image_positional_embeddings.repeat_interleave(num_roi_per_image, dim=0)
 
-        low_res_masks, iou_predictions, mask_decoder_attentions = self.mask_decoder(
+        # transformers>=5: SamMaskDecoder.forward dropped output_attentions and returns
+        # (masks, iou) — no attentions.
+        low_res_masks, iou_predictions = self.mask_decoder(
             image_embeddings=image_embeddings,
             image_positional_embeddings=image_positional_embeddings,
             sparse_prompt_embeddings=sparse_embeddings,
@@ -1690,7 +2069,6 @@ class RSPrompterAnchorMaskHead(FCNMaskHead, BaseModule):
             multimask_output=self.multimask_output,
             attention_similarity=self.attention_similarity,
             target_embedding=self.target_embedding,
-            output_attentions=self.output_attentions,
         )
         h, w = low_res_masks.shape[-2:]
         low_res_masks = low_res_masks.reshape(roi_bs, -1, h, w)

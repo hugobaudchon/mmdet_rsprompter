@@ -8,9 +8,17 @@ import sys
 import warnings
 from setuptools import find_packages, setup
 
-import torch
-from torch.utils.cpp_extension import (BuildExtension, CppExtension,
-                                       CUDAExtension)
+# torch is only needed by the (unused — ext_modules is empty) CUDA extension machinery below.
+# Guarded so pip can build this package in an isolated env without torch, which is required
+# for installing it as a dependency (e.g. CanopyRS's [rsprompter] extra).
+try:
+    import torch
+    from torch.utils.cpp_extension import (BuildExtension, CppExtension,
+                                           CUDAExtension)
+    cmdclass = {'build_ext': BuildExtension}
+except ImportError:
+    torch = None
+    cmdclass = {}
 
 
 def readme():
@@ -220,5 +228,5 @@ if __name__ == '__main__':
             'multimodal': parse_requirements('requirements/multimodal.txt'),
         },
         ext_modules=[],
-        cmdclass={'build_ext': BuildExtension},
+        cmdclass=cmdclass,
         zip_safe=False)

@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import os
 from typing import List, Tuple
 
 import numpy as np
@@ -8,6 +9,7 @@ import torch.nn.functional as F
 from mmcv.cnn import ConvModule, build_conv_layer, build_upsample_layer
 from mmcv.ops.carafe import CARAFEPack
 from mmengine.config import ConfigDict
+from mmengine.dist import is_main_process
 from mmengine.model import BaseModule, ModuleList
 from mmengine.structures import InstanceData
 from torch import Tensor
@@ -23,6 +25,23 @@ BYTES_PER_FLOAT = 4
 # TODO: This memory limit may be too much or too little. It would be better to
 #  determine it based on available resources.
 GPU_MEM_LIMIT = 1024**3  # 1 GB memory limit
+
+
+def _debug_mask_vis_enabled() -> bool:
+    """Check env flag for debug mask logging."""
+    return os.getenv('RSPROMPTER_DEBUG_VIS', '1').lower() not in ('0', 'false', 'off')
+
+
+def _debug_mask_vis_interval(default: int = 3) -> int:
+    """Get env-configured interval for debug mask logging."""
+    try:
+        return max(1, int(os.getenv('RSPROMPTER_DEBUG_VIS_INTERVAL', default)))
+    except Exception:
+        return default
+
+
+# Global counter for debug logging
+_FCN_MASK_DEBUG_ITER = 0
 
 
 @MODELS.register_module()
@@ -346,6 +365,34 @@ class FCNMaskHead(BaseModule):
             img_w = np.round(img_w * w_scale.item()).astype(np.int32)
 
         N = len(mask_preds)
+        
+        # Debug: log mask prediction stats before thresholding
+        global _FCN_MASK_DEBUG_ITER
+        _FCN_MASK_DEBUG_ITER += 1
+        if is_main_process() and _debug_mask_vis_enabled() and _FCN_MASK_DEBUG_ITER % _debug_mask_vis_interval() == 0:
+            with torch.no_grad():
+                if N > 0:
+                    mask_min = float(mask_preds.min().item())
+                    mask_max = float(mask_preds.max().item())
+                    mask_mean = float(mask_preds.mean().item())
+                    # These are already sigmoided values
+                    num_above_thresh = int((mask_preds > rcnn_test_cfg.mask_thr_binary).sum().item())
+                    total_pixels = int(mask_preds.numel())
+                    # Check for any mask with significant positive area
+                    per_mask_pos = []
+                    for i in range(min(N, 5)):
+                        m = mask_preds[i]
+                        pos_ratio = float((m > rcnn_test_cfg.mask_thr_binary).sum().item() / max(1, m.numel()))
+                        per_mask_pos.append(f"{100*pos_ratio:.1f}%")
+                    print(
+                        f"[debug fcn_mask] iter={_FCN_MASK_DEBUG_ITER} n_masks={N} "
+                        f"img_size=({img_h},{img_w}) mask_shape={tuple(mask_preds.shape)} "
+                        f"val_minmax=({mask_min:.6f},{mask_max:.6f}) mean={mask_mean:.6f} "
+                        f"threshold={rcnn_test_cfg.mask_thr_binary} "
+                        f"above_thresh={num_above_thresh}/{total_pixels} ({100*num_above_thresh/max(1,total_pixels):.2f}%) "
+                        f"first_masks_pos_ratio=[{','.join(per_mask_pos)}]"
+                    )
+        
         # The actual implementation split the input into chunks,
         # and paste them chunk by chunk.
         if device.type == 'cpu':
@@ -394,6 +441,24 @@ class FCNMaskHead(BaseModule):
                 masks_chunk = (masks_chunk * 255).to(dtype=torch.uint8)
 
             im_mask[(inds, ) + spatial_inds] = masks_chunk
+        
+        # Debug: log final binary mask stats
+        if is_main_process() and _debug_mask_vis_enabled() and _FCN_MASK_DEBUG_ITER % _debug_mask_vis_interval() == 0:
+            with torch.no_grad():
+                if N > 0:
+                    total_pos = int(im_mask.sum().item())
+                    total_pix = int(im_mask.numel())
+                    per_mask_area = []
+                    for i in range(min(N, 5)):
+                        area = int(im_mask[i].sum().item())
+                        per_mask_area.append(str(area))
+                    print(
+                        f"[debug fcn_mask_final] iter={_FCN_MASK_DEBUG_ITER} "
+                        f"binary_mask_shape={tuple(im_mask.shape)} "
+                        f"total_positive={total_pos}/{total_pix} ({100*total_pos/max(1,total_pix):.4f}%) "
+                        f"first_masks_areas=[{','.join(per_mask_area)}]"
+                    )
+        
         return im_mask
 
 

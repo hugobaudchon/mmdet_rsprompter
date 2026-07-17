@@ -241,7 +241,7 @@ test_pipeline = [
 ]
 
 batch_size = 2
-num_workers = 8
+num_workers = 4
 persistent_workers = True
 indices = None
 
